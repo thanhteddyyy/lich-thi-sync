@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lịch Thi → Google Calendar</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body class="bg-neutral-50 text-neutral-900 min-h-screen antialiased">
+  <main class="max-w-2xl mx-auto px-4 py-12">
+    <header class="mb-8">
+      <h1 class="text-2xl font-semibold tracking-tight">Lịch Thi → Google Calendar</h1>
+      <p class="text-sm text-neutral-500 mt-1">
+        Dán bảng copy từ MyBK (xử lý tức thì) hoặc dán/thả ảnh chụp lịch thi.
+      </p>
+    </header>
+
+    <!-- Khu vực nhập liệu duy nhất -->
+    <section
+      id="dropZone"
+      class="bg-white border border-neutral-200 rounded-xl p-4 shadow-sm transition focus-within:border-neutral-900"
+    >
+      <textarea
+        id="inputBox"
+        rows="4"
+        placeholder="Ctrl+V bảng lịch thi từ MyBK hoặc Ctrl+V / kéo thả ảnh chụp màn hình vào đây..."
+        class="w-full resize-none outline-none text-sm bg-transparent placeholder:text-neutral-400"
+      ></textarea>
+
+      <div class="flex items-center justify-between pt-3 mt-2 border-t border-neutral-100">
+        <label class="text-xs text-neutral-500 hover:text-neutral-900 cursor-pointer flex items-center gap-1.5">
+          <input id="fileInput" type="file" accept="image/*" class="hidden" />
+          <span>📎 Chọn ảnh lịch thi</span>
+        </label>
+        <span id="statusText" class="text-xs text-neutral-400">Sẵn sàng</span>
+      </div>
+    </section>
+
+    <!-- Danh sách kết quả -->
+    <section id="resultSection" class="hidden mt-8">
+      <div class="flex items-center justify-between mb-3">
+        <h2 id="examCount" class="text-sm font-medium text-neutral-700"></h2>
+        <div class="flex items-center gap-2">
+          <button
+            id="btnIcs"
+            class="text-xs px-3 py-1.5 rounded-lg border border-neutral-200 bg-white hover:bg-neutral-100 transition"
+          >
+            Tải file .ics
+          </button>
+          <button
+            id="btnSync"
+            class="text-xs px-3.5 py-1.5 rounded-lg bg-neutral-900 text-white font-medium hover:bg-neutral-800 transition disabled:opacity-50"
+          >
+            Đồng bộ Google Calendar
+          </button>
+        </div>
+      </div>
+
+      <div id="examList" class="space-y-2"></div>
+    </section>
+  </main>
+
+  <script>
+    // =========================================================================
+    // DÁN GOOGLE CLIENT ID CỦA BẠN VÀO ĐÂY
+    // =========================================================================
+    const GOOGLE_CLIENT_ID = 'DAN_CLIENT_ID_CUA_BAN_VAO_DAY.apps.googleusercontent.com';
+
+    let currentExams = [];
+
+    const inputBox = document.getElementById('inputBox');
+    const fileInput = document.getElementById('fileInput');
+    const dropZone = document.getElementById('dropZone');
+    const statusText = document.getElementById('statusText');
+    const resultSection = document.getElementById('resultSection');
+    const examList = document.getElementById('examList');
+    const examCount = document.getElementById('examCount');
+    const btnSync = document.getElementById('btnSync');
+    const btnIcs = document.getElementById('btnIcs');
+
+    // --- 1. Bộ đọc tức thì (0ms) cho bảng MyBK ---
+    function parseMyBK(text) {
+      const lines = text.trim().split(/\r?\n/);
+      const exams = [];
+
+      for (const line of lines) {
+        const cols = line.split('\t').map(c => c.trim());
+        if (cols.length < 10) continue;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(cols[3])) continue;
+
+        const [h, m] = cols[8].replace('g', ':').split(':').map(Number);
+        const duration = parseInt(cols[9], 10) || 90;
+        const startMins = h * 60 + m;
+        const endMins = startMins + duration;
+
+        const fmt = (total) =>
+          `${String(Math.floor(total / 60) % 24).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+
+        exams.push({
+          subject: cols[1],
+          date: cols[3],
+          start: fmt(startMins),
+          end: fmt(endMins),
+          room: `${cols[6]} (${cols[5]})`,
+          note: `Loại thi: ${cols[4]} | Nhóm lớp: ${cols[2]}`
+        });
+      }
+
+      return exams.sort((a, b) => `${a.date} ${a.start}`.localeCompare(`${b.date} ${b.start}`));
+    }
+
+    // --- 2. Gọi API /api/parse (Gemini) cho ảnh hoặc văn bản tự do ---
+    async function parseWithAI(payload) {
+      statusText.textContent = 'Đang đọc bằng AI...';
+      try {
+        const res = await fetch('/api/parse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Lỗi máy chủ');
+        renderExams(data.exams || []);
+        statusText.textContent = `Đã đọc xong (${data.exams?.length || 0} môn)`;
+      } catch (err) {
+        statusText.textContent = `Lỗi: ${err.message}`;
+      }
+    }
+
+    // --- 3. Xử lý đầu vào (Text & Ảnh) ---
+    function handleText(text) {
+      if (!text.trim()) return;
+      const mybk = parseMyBK(text);
+      if (mybk.length > 0) {
+        renderExams(mybk);
+        statusText.textContent = `Đã đọc tức thì ${mybk.length} môn (MyBK)`;
+      } else {
+        parseWithAI({ rawText: text });
+      }
+    }
+
+    function handleImageFile(file) {
+      if (!file || !file.type.startsWith('image/')) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64 = reader.result.split(',')[1];
+        parseWithAI({ imageBase64: base64, mimeType: file.type });
+      };
+      reader.readAsDataURL(file);
+    }
+
+    inputBox.addEventListener('paste', (e) => {
+      const items = e.clipboardData?.items || [];
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          e.preventDefault();
+          handleImageFile(item.getAsFile());
+          return;
+        }
+      }
+      setTimeout(() => handleText(inputBox.value), 50);
+    });
+
+    inputBox.addEventListener('input', () => {
+      const mybk = parseMyBK(inputBox.value);
+      if (mybk.length > 0) {
+        renderExams(mybk);
+        statusText.textContent = `Đã đọc tức thì ${mybk.length} môn (MyBK)`;
+      }
+    });
+
+    fileInput.addEventListener('change', (e) => handleImageFile(e.target.files[0]));
+    dropZone.addEventListener('dragover', (e) => { e.preventDefault(); dropZone.classList.add('border-neutral-900'); });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('border-neutral-900'));
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('border-neutral-900');
+      handleImageFile(e.dataTransfer.files[0]);
+    });
+
+    // --- 4. Hiển thị danh sách ---
+    function renderExams(exams) {
+      currentExams = exams;
+      if (!exams.length) {
+        resultSection.classList.add('hidden');
+        return;
+      }
+      resultSection.classList.remove('hidden');
+      examCount.textContent = `Tìm thấy ${exams.length} môn thi`;
+      examList.innerHTML = exams.map((ex) => `
+        <div class="bg-white border border-neutral-200 rounded-lg px-4 py-3 flex items-center justify-between gap-4">
+          <div class="min-w-0">
+            <div class="font-medium text-sm truncate">${ex.subject}</div>
+            <div class="text-xs text-neutral-500 mt-0.5">${ex.room} · ${ex.note || ''}</div>
+          </div>
+          <div class="text-right shrink-0">
+            <div class="text-sm font-medium tabular-nums">${ex.date}</div>
+            <div class="text-xs text-neutral-500 tabular-nums">${ex.start} – ${ex.end}</div>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    // --- 5. Đồng bộ 1-click lên Google Calendar ---
+    btnSync.addEventListener('click', () => {
+      if (!currentExams.length) return;
+      if (GOOGLE_CLIENT_ID.includes('DAN_CLIENT_ID')) {
+        alert('Bạn chưa dán GOOGLE_CLIENT_ID vào file index.html!');
+        return;
+      }
+
+      const tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: GOOGLE_CLIENT_ID,
+        scope: 'https://www.googleapis.com/auth/calendar.events',
+        callback: async (tokenResponse) => {
+          if (!tokenResponse.access_token) return;
+          btnSync.disabled = true;
+          btnSync.textContent = 'Đang đồng bộ...';
+
+          let success = 0;
+          for (const exam of currentExams) {
+            const event = {
+              summary: `[Thi] ${exam.subject}`,
+              location: exam.room,
+              description: exam.note || '',
+              start: { dateTime: `${exam.date}T${exam.start}:00+07:00`, timeZone: 'Asia/Ho_Chi_Minh' },
+              end:   { dateTime: `${exam.date}T${exam.end}:00+07:00`,   timeZone: 'Asia/Ho_Chi_Minh' },
+              reminders: {
+                useDefault: false,
+                overrides: [
+                  { method: 'popup', minutes: 1440 },
+                  { method: 'popup', minutes: 60 }
+                ]
+              }
+            };
+
+            const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${tokenResponse.access_token}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify(event)
+            });
+            if (res.ok) success++;
+          }
+
+          btnSync.disabled = false;
+          btnSync.textContent = 'Đồng bộ Google Calendar';
+          alert(`Đã thêm thành công ${success}/${currentExams.length} môn thi vào Google Calendar!`);
+        }
+      });
+
+      tokenClient.requestAccessToken({ prompt: 'consent' });
+    });
+
+    // --- 6. Dự phòng: Xuất file .ics ---
+    btnIcs.addEventListener('click', () => {
+      if (!currentExams.length) return;
+      const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//LichThiSync//VN'];
+      for (const ex of currentExams) {
+        const dtStart = `${ex.date.replace(/-/g, '')}T${ex.start.replace(':', '')}00`;
+        const dtEnd = `${ex.date.replace(/-/g, '')}T${ex.end.replace(':', '')}00`;
+        lines.push(
+          'BEGIN:VEVENT',
+          `DTSTART;TZID=Asia/Ho_Chi_Minh:${dtStart}`,
+          `DTEND;TZID=Asia/Ho_Chi_Minh:${dtEnd}`,
+          `SUMMARY:[Thi] ${ex.subject}`,
+          `LOCATION:${ex.room}`,
+          `DESCRIPTION:${ex.note || ''}`,
+          'END:VEVENT'
+        );
+      }
+      lines.push('END:VCALENDAR');
+      const blob = new Blob([lines.join('\r\n')], { type: 'text/calendar;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'lich-thi.ics';
+      a.click();
+    });
+  </script>
+</body>
+</html>
